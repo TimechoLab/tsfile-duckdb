@@ -158,8 +158,23 @@ static void ListTsFileCopyOptions(ClientContext &, CopyOptionsInput &input) {
 	options["tag_columns"] = CopyOption(LogicalType::ANY, CopyOptionMode::WRITE_ONLY);
 }
 
+#ifdef TSFILE_DUCKDB_V2
+using TsFileColumnName = Identifier;
+#else
+using TsFileColumnName = string;
+#endif
+
 static unique_ptr<FunctionData> BindTsFileCopy(ClientContext &, CopyFunctionBindInput &input,
-                                               const vector<string> &names, const vector<LogicalType> &sql_types) {
+                                               const vector<TsFileColumnName> &input_names,
+                                               const vector<LogicalType> &sql_types) {
+#ifdef TSFILE_DUCKDB_V2
+	vector<string> names;
+	for (auto &name : input_names) {
+		names.emplace_back(name.GetIdentifierName());
+	}
+#else
+	auto &names = input_names;
+#endif
 	D_ASSERT(names.size() == sql_types.size());
 	if (names.empty()) {
 		throw BinderException("COPY FORMAT tsfile requires at least one input column");
@@ -171,7 +186,7 @@ static unique_ptr<FunctionData> BindTsFileCopy(ClientContext &, CopyFunctionBind
 
 	vector<Value> tag_values;
 	for (auto &option : input.info.options) {
-		auto key = StringUtil::Lower(option.first);
+		auto key = StringUtil::Lower(static_cast<const string &>(option.first));
 		if (key == "table_name") {
 			result->table_name = OptionString("TABLE_NAME", option.second, true);
 		} else if (key == "time_column") {
@@ -405,8 +420,10 @@ static void SinkTsFileCopy(ExecutionContext &, FunctionData &bind_data, GlobalFu
 		tablet_column_for_input[i] = tablet_column++;
 	}
 
+	ERRNO error = RET_OK;
 	auto tablet = tablet_new(column_names.data(), column_types.data(), NumericCast<uint32_t>(column_names.size()),
-	                         NumericCast<uint32_t>(input.size()));
+	                         NumericCast<uint32_t>(input.size()), &error);
+	ThrowTsFileError("tablet allocation", error);
 	if (!tablet) {
 		throw IOException("Could not allocate TsFile tablet");
 	}
@@ -414,7 +431,11 @@ static void SinkTsFileCopy(ExecutionContext &, FunctionData &bind_data, GlobalFu
 	try {
 		vector<UnifiedVectorFormat> formats(bind.column_names.size());
 		for (idx_t i = 0; i < bind.column_names.size(); i++) {
+#ifdef TSFILE_DUCKDB_V2
+			input.data[i].ToUnifiedFormat(formats[i]);
+#else
 			input.data[i].ToUnifiedFormat(input.size(), formats[i]);
+#endif
 		}
 
 		auto time_values = UnifiedVectorFormat::GetData<int64_t>(formats[bind.time_column_index]);

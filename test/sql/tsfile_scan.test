@@ -82,7 +82,7 @@ WHERE time > 9223372036854775807;
 ----
 0
 
-# Unsupported FIELD filters remain above the scan and retain SQL semantics.
+# A filter-only FIELD can be used with count(*) and a time range.
 query I
 SELECT count(*)
 FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')

@@ -47,15 +47,8 @@ set(TSFILE_CMAKE_ARGS
     -DBUILD_TEST:BOOL=OFF
     -DBUILD_TOOLS:BOOL=OFF
     -DENABLE_ANTLR4:BOOL=OFF
+    -DENABLE_S3:BOOL=OFF
     -DCMAKE_POSITION_INDEPENDENT_CODE:BOOL=ON)
-
-if(MSVC)
-  # TsFile declares CMake 3.11, so CMP0091 otherwise keeps its OLD behavior
-  # and ignores CMAKE_MSVC_RUNTIME_LIBRARY. Opt in before TsFile's project()
-  # call so its static archives use the same CRT as DuckDB.
-  list(APPEND TSFILE_CMAKE_ARGS
-       -DCMAKE_POLICY_DEFAULT_CMP0091:STRING=NEW)
-endif()
 
 if(NOT MSVC)
   if(CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -67,6 +60,8 @@ if(NOT MSVC)
 endif()
 
 foreach(TSFILE_TOOLCHAIN_VAR
+        TSFILE_DEPENDENCY_CACHE
+        TSFILE_DEPENDENCY_OFFLINE
         CMAKE_BUILD_TYPE
         CMAKE_C_COMPILER
         CMAKE_CXX_COMPILER
@@ -116,7 +111,12 @@ function(tsfile_archive_path OUTPUT_VAR ARCHIVE_NAME CONFIG_NAME)
       PARENT_SCOPE)
 endfunction()
 
-set(TSFILE_ARCHIVE_NAMES tsfile snappy LZ4 lzokay z)
+set(TSFILE_ZSTD_NAME zstd)
+if(MSVC OR (WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT MINGW))
+  set(TSFILE_ZSTD_NAME zstd_static)
+endif()
+set(TSFILE_ARCHIVE_NAMES tsfile snappy tsfile_lz4_bundled tsfile_lzokay_bundled
+                         z ${TSFILE_ZSTD_NAME})
 set(TSFILE_BUILD_BYPRODUCTS "")
 if(CMAKE_CONFIGURATION_TYPES)
   foreach(TSFILE_CONFIG ${CMAKE_CONFIGURATION_TYPES})
@@ -175,9 +175,10 @@ endfunction()
 
 import_tsfile_archive(tsfile_sdk tsfile)
 import_tsfile_archive(tsfile_snappy snappy)
-import_tsfile_archive(tsfile_lz4 LZ4)
-import_tsfile_archive(tsfile_lzokay lzokay)
+import_tsfile_archive(tsfile_lz4 tsfile_lz4_bundled)
+import_tsfile_archive(tsfile_lzokay tsfile_lzokay_bundled)
 import_tsfile_archive(tsfile_zlib z)
+import_tsfile_archive(tsfile_zstd ${TSFILE_ZSTD_NAME})
 find_package(Threads REQUIRED)
 target_compile_definitions(tsfile_sdk INTERFACE TSFILE_STATIC)
 if(MSVC)
@@ -188,7 +189,7 @@ if(MSVC)
 endif()
 target_include_directories(tsfile_sdk INTERFACE "${TSFILE_CPP_SOURCE_DIR}/src")
 target_link_libraries(tsfile_sdk INTERFACE tsfile_snappy tsfile_lz4
-                                             tsfile_lzokay tsfile_zlib
+                                             tsfile_lzokay tsfile_zlib tsfile_zstd
                                              Threads::Threads)
 
 include_directories(src/include "${TSFILE_CPP_SOURCE_DIR}/src")
@@ -199,6 +200,12 @@ set(EXTENSION_SOURCES
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} "-warnings" ${EXTENSION_SOURCES})
+
+# DuckDB 2.x binds comparisons as functions and uses Identifier for SQL names.
+if(DUCKDB_MAJOR_VERSION GREATER_EQUAL 2)
+  target_compile_definitions(${EXTENSION_NAME} PRIVATE TSFILE_DUCKDB_V2)
+  target_compile_definitions(${LOADABLE_EXTENSION_NAME} PRIVATE TSFILE_DUCKDB_V2)
+endif()
 
 target_link_libraries(${EXTENSION_NAME} tsfile_sdk)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} tsfile_sdk)
