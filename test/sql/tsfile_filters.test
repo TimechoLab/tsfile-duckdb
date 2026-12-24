@@ -1,0 +1,191 @@
+# name: test/sql/tsfile_filters.test
+# description: Push FIELD predicates into the TsFile table reader
+# group: [sql]
+
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+require tsfile
+
+# The filter columns are absent from the output. The three filters must reach
+# the same scan and leave only the projected time column.
+query TT
+EXPLAIN SELECT time FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s0 = 'b' AND 1080 < s2 AND time > 1760106081000;
+----
+physical_plan	<REGEX>:.*Time Range.*TAG Filter.*FIELD Filter.*s2.*1080.*Projections.*time.*
+
+query III
+SELECT count(*), min(time), max(time)
+FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s0 = 'b' AND 1080 < s2 AND time > 1760106081000;
+----
+16	1760106091000	1760106109000
+
+# Integer range endpoints, filter-only columns and disjunctions.
+query III
+SELECT count(*), min(s2), max(s2)
+FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 > 1011 AND s2 <= 1016;
+----
+4	1012	1015
+
+query I
+SELECT time FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s6 = 21 OR s2 > 1097 ORDER BY time;
+----
+1760106021000
+1760106108000
+1760106109000
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 IS NULL AND s6 IS NULL AND s4 IS NOT NULL;
+----
+8
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE NOT (s2 > 1014 OR s6 IS NULL);
+----
+5
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 NOT IN (1010, 1012, 1075);
+----
+49
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 NOT IN (1010, NULL);
+----
+0
+
+# FIELD types use their native comparisons, including packed calendar dates,
+# nanosecond timestamps, TEXT and STRING.
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s8 BETWEEN DATE '2024-10-20' AND DATE '2024-10-21'
+  AND s5 = make_timestamp_ns(1010) AND s4 = 'v10' AND s9 = 'text10';
+----
+1
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 <> 1011 AND s7 > 11.4 AND s3 < 3.0;
+----
+4
+
+# Do not split an OR across filter categories or lose an unsupported child.
+query TT
+EXPLAIN SELECT time FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s0 = 'a' OR s6 > 100;
+----
+physical_plan	<!REGEX>:.*(FIELD|TAG) Filter.*
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s0 = 'a' OR s6 > 100;
+----
+38
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 > 1050 OR length(s9) > 2;
+----
+52
+
+# A separate supported conjunct is still pushed.
+query TT
+EXPLAIN SELECT time FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 > 1010 AND length(s9) > 3;
+----
+physical_plan	<REGEX>:.*length.*s9.*FIELD Filter.*s2.*
+
+query I
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s2 IS DISTINCT FROM 1012;
+----
+59
+
+# Reuse a bound filter without consuming the SDK expression.
+statement ok
+PREPARE tsfile_filter AS
+SELECT count(*) FROM read_tsfile('test/data/simple_table_t1.tsfile', 'test')
+WHERE s0 = 'a' AND s2 BETWEEN 1010 AND 1015;
+
+query I
+EXECUTE tsfile_filter;
+----
+6
+
+query I
+EXECUTE tsfile_filter;
+----
+6
+
+# NULL, infinities and NaN obey DuckDB comparison order. String literal length
+# includes every byte after an embedded NUL.
+statement ok
+COPY (
+    SELECT i AS time, x, x::FLOAT AS y, i % 2 = 1 AS enabled,
+           CASE WHEN i = 1 THEN 'a' || chr(0) || 'b' ELSE 'a' END AS label
+    FROM (VALUES (1::BIGINT, 'NaN'::DOUBLE), (2, 'Infinity'::DOUBLE),
+                 (3, '-Infinity'::DOUBLE), (4, 9.0::DOUBLE), (5, NULL::DOUBLE)) v(i, x)
+    ORDER BY time
+) TO '__TEST_DIR__/tsfile_special_values.tsfile' (FORMAT tsfile, TABLE_NAME sensors);
+
+query I
+SELECT time FROM read_tsfile('__TEST_DIR__/tsfile_special_values.tsfile', 'sensors')
+WHERE x >= 9 AND y > 8 ORDER BY time;
+----
+1
+2
+4
+
+query I
+SELECT time FROM read_tsfile('__TEST_DIR__/tsfile_special_values.tsfile', 'sensors')
+WHERE enabled AND label = 'a' || chr(0) || 'b';
+----
+1
+
+query I
+SELECT time FROM read_tsfile('__TEST_DIR__/tsfile_special_values.tsfile', 'sensors')
+WHERE NOT enabled AND x BETWEEN 0 AND 9;
+----
+4
+
+query I
+SELECT time FROM read_tsfile('__TEST_DIR__/tsfile_special_values.tsfile', 'sensors')
+WHERE x = 'NaN'::DOUBLE;
+----
+1
+
+# UTF-16 TAG ordering puts a supplementary character before U+E000.
+# Preserve DuckDB ordering on the residual TAG range while pushing the FIELD.
+statement ok
+COPY (
+    SELECT * FROM (VALUES (1::BIGINT, chr(128515), 2), (2, chr(57344), 3)) v(time, device, m)
+    ORDER BY device, time
+) TO '__TEST_DIR__/tsfile_tag_order.tsfile' (FORMAT tsfile, TABLE_NAME sensors, TAG_COLUMNS (device));
+
+query I
+SELECT time FROM read_tsfile('__TEST_DIR__/tsfile_tag_order.tsfile', 'sensors')
+WHERE device < chr(128515) AND m >= 2;
+----
+2

@@ -27,10 +27,16 @@ This extension provides both sides of a table-model TsFile workflow:
 TsFile -> read_tsfile -> DuckDB SQL -> COPY FORMAT tsfile -> TsFile
 ```
 
-The examples below use the locally built extension. The same SQL applies to
-the packaged community extension once it is available.
+The FIELD pushdown examples require extension version 0.2.0 or later.
 
 ## Load the extension
+
+To use the published community version:
+
+```sql
+INSTALL tsfile FROM community;
+LOAD tsfile;
+```
 
 The local build produces an unsigned loadable extension. Start DuckDB with
 `-unsigned` and load it explicitly:
@@ -52,7 +58,7 @@ SELECT *
 FROM read_tsfile('/data/measurements.tsfile', 'sensors');
 ```
 
-Projection, time predicates, and TAG predicates can be written as normal SQL.
+Write projection, time, TAG and FIELD predicates in SQL.
 Time predicates are pushed into the TsFile scan when they use `=`, `<`, `<=`,
 `>`, `>=`, or `BETWEEN`:
 
@@ -73,10 +79,34 @@ WHERE (device_id = 'device-01' OR device_id = 'device-02')
   AND time BETWEEN 1700000000000 AND 1700003600000;
 ```
 
-Use `EXPLAIN` to verify the scan. Pushed predicates appear as `Time Range` and
-`TAG Filter` properties of `READ_TSFILE`. FIELD predicates and unsupported TAG
-expressions, including arbitrary `NOT (...)`, remain in DuckDB and are evaluated
-after the scan.
+### Filter on measurement values
+
+To find when a device ran hot while its humidity reading was missing, filter
+on two FIELD columns and return just the timestamps:
+
+```sql
+EXPLAIN
+SELECT time
+FROM read_tsfile('/data/measurements.tsfile', 'sensors')
+WHERE device_id = 'device-01'
+  AND time BETWEEN 1700000000000 AND 1700003600000
+  AND temperature >= 25
+  AND humidity IS NULL;
+```
+
+The scan shows `Time Range`, `TAG Filter` and `FIELD Filter`. Remove `EXPLAIN`
+to run the query. Columns used only by a pushed predicate need not appear in
+the output, including for `count(*)`.
+
+FIELD pushdown supports comparisons to type-compatible constants (`=`, `!=`,
+`<`, `<=`, `>`, `>=`), ranges, `IS NULL`, `IS NOT NULL`, boolean columns and
+combinations using `AND`, `OR` and `NOT`. Short `IN` and `NOT IN` lists of
+non-NULL constants can also be pushed when DuckDB keeps them as predicates.
+
+DuckDB evaluates expressions that cannot be translated in full, such as
+`device_id = 'device-01' OR temperature >= 25`. An independent time or FIELD
+condition joined with `AND` can still be pushed. Comparisons with a NaN
+literal and expressions requiring a cast of the column stay in DuckDB.
 
 The global TsFile time axis is exposed as DuckDB `BIGINT`. A TsFile timestamp
 measurement is exposed as DuckDB `TIMESTAMP_NS`.
@@ -222,9 +252,7 @@ ORDER BY device_id, region, time
 The first writer implementation currently has these limitations:
 
 - `TIME_COLUMN` must be a `BIGINT`.
-- DATE FIELD writing is temporarily unsupported because the pinned TsFile DATE
-  conversion depends on the local timezone. Existing DATE measurements remain
-  readable.
+- COPY does not yet write DATE columns. Existing DATE measurements can be read and filtered.
 - Direct writes with `USE_TMP_FILE false` require a new target path. To replace
   an existing file, leave temporary-file handling enabled (the default).
 - TAG and TIME values cannot be NULL.

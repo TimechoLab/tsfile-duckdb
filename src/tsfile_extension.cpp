@@ -49,7 +49,7 @@
 #undef ArrowSchema
 #undef ArrowArray
 
-#include <cstdlib>
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -62,54 +62,21 @@ struct TsFileSchemaList {
 	uint32_t count = 0;
 
 	~TsFileSchemaList() {
-		if (!schemas) {
-			return;
-		}
-		for (uint32_t i = 0; i < count; i++) {
-			free_table_schema(schemas[i]);
-		}
-		std::free(schemas);
+		tsfile_free_table_schema_array(schemas, count);
 	}
 };
 
-enum class TsFileTagFilterKind : uint8_t { COMPARISON, BETWEEN, IS_NULL, IS_NOT_NULL, AND, OR };
+struct TsFileExpressionDeleter {
+	void operator()(ExpressionHandle expression) const {
+		tsfile_expression_free(expression);
+	}
+};
 
-struct TsFileTagFilterSpec {
-	TsFileTagFilterKind kind = TsFileTagFilterKind::COMPARISON;
-	TagFilterOp comparison = TAG_FILTER_EQ;
-	string column_name;
-	string value;
-	string upper;
+using TsFileExpression = unique_ptr<void, TsFileExpressionDeleter>;
+
+struct TsFileFilter {
+	TsFileExpression expression;
 	string display;
-	vector<unique_ptr<TsFileTagFilterSpec>> children;
-
-	unique_ptr<TsFileTagFilterSpec> Copy() const {
-		auto result = make_uniq<TsFileTagFilterSpec>();
-		result->kind = kind;
-		result->comparison = comparison;
-		result->column_name = column_name;
-		result->value = value;
-		result->upper = upper;
-		result->display = display;
-		for (auto &child : children) {
-			result->children.emplace_back(child->Copy());
-		}
-		return result;
-	}
-
-	bool Equals(const TsFileTagFilterSpec &other) const {
-		if (kind != other.kind || comparison != other.comparison || column_name != other.column_name ||
-		    value != other.value || upper != other.upper || display != other.display ||
-		    children.size() != other.children.size()) {
-			return false;
-		}
-		for (idx_t i = 0; i < children.size(); i++) {
-			if (!children[i]->Equals(*other.children[i])) {
-				return false;
-			}
-		}
-		return true;
-	}
 };
 
 struct TsFileBindData : public TableFunctionData {
@@ -118,7 +85,10 @@ struct TsFileBindData : public TableFunctionData {
 	vector<string> column_names;
 	vector<TSDataType> column_types;
 	vector<ColumnCategory> column_categories;
-	vector<unique_ptr<TsFileTagFilterSpec>> tag_filters;
+	// The SDK borrows unbound expressions and creates its own bindings per scan.
+	// Bind data copies can safely share the immutable roots.
+	shared_ptr<const TsFileFilter> tag_filter;
+	shared_ptr<const TsFileFilter> field_filter;
 	int64_t start_time = std::numeric_limits<int64_t>::min();
 	int64_t end_time = std::numeric_limits<int64_t>::max();
 	bool empty = false;
@@ -131,9 +101,8 @@ struct TsFileBindData : public TableFunctionData {
 		result->column_names = column_names;
 		result->column_types = column_types;
 		result->column_categories = column_categories;
-		for (auto &tag_filter : tag_filters) {
-			result->tag_filters.emplace_back(tag_filter->Copy());
-		}
+		result->tag_filter = tag_filter;
+		result->field_filter = field_filter;
 		result->start_time = start_time;
 		result->end_time = end_time;
 		result->empty = empty;
@@ -142,25 +111,16 @@ struct TsFileBindData : public TableFunctionData {
 
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<TsFileBindData>();
-		if (file_path != other.file_path || table_name != other.table_name || column_names != other.column_names ||
-		    column_types != other.column_types || column_categories != other.column_categories ||
-		    start_time != other.start_time || end_time != other.end_time || empty != other.empty ||
-		    tag_filters.size() != other.tag_filters.size()) {
-			return false;
-		}
-		for (idx_t i = 0; i < tag_filters.size(); i++) {
-			if (!tag_filters[i]->Equals(*other.tag_filters[i])) {
-				return false;
-			}
-		}
-		return true;
+		return file_path == other.file_path && table_name == other.table_name && column_names == other.column_names &&
+		       column_types == other.column_types && column_categories == other.column_categories &&
+		       start_time == other.start_time && end_time == other.end_time && empty == other.empty &&
+		       tag_filter == other.tag_filter && field_filter == other.field_filter;
 	}
 };
 
 struct TsFileScanState : public GlobalTableFunctionState {
 	TsFileReader reader = nullptr;
 	ResultSet result_set = nullptr;
-	TagFilterHandle tag_filter = nullptr;
 	TsFileArrowArray current_array {};
 	TsFileArrowSchema current_schema {};
 	vector<idx_t> arrow_child_for_output;
@@ -185,9 +145,6 @@ struct TsFileScanState : public GlobalTableFunctionState {
 		if (result_set) {
 			free_tsfile_result_set(&result_set);
 		}
-		if (tag_filter) {
-			tsfile_tag_filter_free(tag_filter);
-		}
 		if (reader) {
 			tsfile_reader_close(reader);
 			reader = nullptr;
@@ -195,16 +152,54 @@ struct TsFileScanState : public GlobalTableFunctionState {
 	}
 };
 
+#ifdef TSFILE_DUCKDB_V2
+using TsFileColumnName = Identifier;
+#else
+using TsFileColumnName = string;
+#endif
+
+static const Value &ConstantValue(const Expression &expr) {
+	auto &constant = expr.Cast<BoundConstantExpression>();
+#ifdef TSFILE_DUCKDB_V2
+	return constant.GetValue();
+#else
+	return constant.value;
+#endif
+}
+
+static const LogicalType &ExpressionReturnType(const Expression &expr) {
+#ifdef TSFILE_DUCKDB_V2
+	return expr.GetReturnType();
+#else
+	return expr.return_type;
+#endif
+}
+
+template <class T>
+static const vector<unique_ptr<Expression>> &FilterChildren(const T &expr) {
+#ifdef TSFILE_DUCKDB_V2
+	return expr.GetChildren();
+#else
+	return expr.children;
+#endif
+}
+
 static bool TryGetTsFileColumnIndex(const Expression &expression, const LogicalGet &get, idx_t &column_index) {
 	if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 		return false;
 	}
 	auto &column = expression.Cast<BoundColumnRefExpression>();
-	if (column.depth != 0 || column.binding.table_index != get.table_index ||
-	    column.binding.column_index >= get.GetColumnIds().size()) {
+#ifdef TSFILE_DUCKDB_V2
+	auto &binding = column.Binding();
+	auto depth = column.Depth();
+#else
+	auto &binding = column.binding;
+	auto depth = column.depth;
+#endif
+	if (depth != 0 || binding.table_index != get.table_index || binding.column_index >= get.GetColumnIds().size()) {
 		return false;
 	}
-	auto &projected_column = get.GetColumnIds()[column.binding.column_index];
+	auto &projected_column = get.GetColumnIds()[binding.column_index];
 	if (!projected_column.HasPrimaryIndex() || projected_column.IsVirtualColumn()) {
 		return false;
 	}
@@ -212,17 +207,60 @@ static bool TryGetTsFileColumnIndex(const Expression &expression, const LogicalG
 	return true;
 }
 
-static bool IsTimeColumn(const Expression &expression, const LogicalGet &get) {
-	idx_t column_index;
-	return TryGetTsFileColumnIndex(expression, get, column_index) && column_index == 0;
+// Normalize comparisons and ranges before deciding whether a predicate belongs
+// to the time axis, the device filter or the value filter.
+struct TsFileComparison {
+	const Expression *column;
+	const Expression *value;
+	ExpressionType op;
+	const Expression *upper;
+	ExpressionType upper_op;
+};
+
+static TsFileComparison GetComparison(const Expression &expr) {
+	TsFileComparison result {};
+#ifdef TSFILE_DUCKDB_V2
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return result;
+	}
+	auto &fn = expr.Cast<BoundFunctionExpression>();
+	if (fn.GetExpressionType() == ExpressionType::COMPARE_BETWEEN && BoundBetweenExpression::HasValidBindData(fn)) {
+		return {&BoundBetweenExpression::Input(fn), &BoundBetweenExpression::LowerBound(fn),
+		        BoundBetweenExpression::LowerComparisonType(fn), &BoundBetweenExpression::UpperBound(fn),
+		        BoundBetweenExpression::UpperComparisonType(fn)};
+	}
+	if (!BoundComparisonExpression::IsComparison(fn)) {
+		return result;
+	}
+	result.column = &BoundComparisonExpression::Left(fn);
+	result.value = &BoundComparisonExpression::Right(fn);
+#else
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_BETWEEN) {
+		auto &between = expr.Cast<BoundBetweenExpression>();
+		return {between.input.get(), between.lower.get(), between.LowerComparisonType(), between.upper.get(),
+		        between.UpperComparisonType()};
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+		return result;
+	}
+	auto &cmp = expr.Cast<BoundComparisonExpression>();
+	result.column = cmp.left.get();
+	result.value = cmp.right.get();
+#endif
+	result.op = expr.GetExpressionType();
+	if (result.column->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+		std::swap(result.column, result.value);
+		result.op = FlipComparisonExpression(result.op);
+	}
+	return result;
 }
 
-static bool TryGetTimeConstant(const Expression &expression, int64_t &result) {
-	if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+static bool TryGetTimeConstant(const Expression &expr, int64_t &result) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		return false;
 	}
-	auto value = expression.Cast<BoundConstantExpression>().value;
-	if (value.IsNull() || !value.DefaultTryCastAs(LogicalType::BIGINT)) {
+	auto &value = ConstantValue(expr);
+	if (value.IsNull() || value.type() != LogicalType::BIGINT) {
 		return false;
 	}
 	result = BigIntValue::Get(value);
@@ -262,265 +300,305 @@ static bool ApplyTimeComparison(TsFileBindData &bind_data, ExpressionType compar
 	return true;
 }
 
-static bool TryPushdownTimeComparison(LogicalGet &get, TsFileBindData &bind_data, Expression &expression) {
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_BETWEEN) {
-		auto &between = expression.Cast<BoundBetweenExpression>();
-		int64_t lower;
-		int64_t upper;
-		if (!IsTimeColumn(*between.input, get) || !TryGetTimeConstant(*between.lower, lower) ||
-		    !TryGetTimeConstant(*between.upper, upper)) {
-			return false;
-		}
-		ApplyTimeComparison(bind_data, between.LowerComparisonType(), lower);
-		ApplyTimeComparison(bind_data, between.UpperComparisonType(), upper);
+static bool TryPushdownTimeComparison(const LogicalGet &get, TsFileBindData &bind, const Expression &expr) {
+	auto cmp = GetComparison(expr);
+	idx_t index;
+	int64_t lower, upper;
+	if (!cmp.column || !TryGetTsFileColumnIndex(*cmp.column, get, index) || index != 0 ||
+	    !TryGetTimeConstant(*cmp.value, lower) || (cmp.upper && !TryGetTimeConstant(*cmp.upper, upper))) {
+		return false;
+	}
+	return ApplyTimeComparison(bind, cmp.op, lower) && (!cmp.upper || ApplyTimeComparison(bind, cmp.upper_op, upper));
+}
+
+// On failure the SDK leaves both children with the caller. In particular, keep
+// an existing AND tree intact if adding a predicate exceeds the SDK depth limit.
+static bool CombineFilters(TsFileExpression &left, TsFileExpression right, bool is_or = false) {
+	if (!right) {
+		return false;
+	}
+	if (!left) {
+		left = std::move(right);
 		return true;
 	}
-
-	if (expression.GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+	auto parent =
+	    is_or ? tsfile_expression_or(left.get(), right.get()) : tsfile_expression_and(left.get(), right.get());
+	if (!parent) {
 		return false;
 	}
-	auto &comparison = expression.Cast<BoundComparisonExpression>();
-	int64_t value;
-	if (IsTimeColumn(*comparison.left, get) && TryGetTimeConstant(*comparison.right, value)) {
-		return ApplyTimeComparison(bind_data, comparison.GetExpressionType(), value);
-	}
-	if (IsTimeColumn(*comparison.right, get) && TryGetTimeConstant(*comparison.left, value)) {
-		auto comparison_type = comparison.GetExpressionType();
-		switch (comparison_type) {
-		case ExpressionType::COMPARE_EQUAL:
-		case ExpressionType::COMPARE_GREATERTHAN:
-		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-		case ExpressionType::COMPARE_LESSTHAN:
-		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-			return ApplyTimeComparison(bind_data, FlipComparisonExpression(comparison_type), value);
-		default:
-			return false;
-		}
-	}
-	return false;
+	left.release();
+	right.release();
+	left.reset(parent);
+	return true;
 }
 
-static bool TryGetTagColumnIndex(const Expression &expression, const LogicalGet &get, const TsFileBindData &bind_data,
-                                 idx_t &column_index) {
-	if (!TryGetTsFileColumnIndex(expression, get, column_index) || column_index >= bind_data.column_names.size()) {
-		return false;
+static TsFileExpression NegateFilter(TsFileExpression child) {
+	if (!child) {
+		return nullptr;
 	}
-	return bind_data.column_categories[column_index] == TAG;
+	auto parent = tsfile_expression_not(child.get());
+	if (parent) {
+		child.release();
+	}
+	return TsFileExpression(parent);
 }
 
-static bool TryGetStringConstant(const Expression &expression, string &value) {
+static bool TryGetLiteral(const Expression &expression, const LogicalType &type, ExpressionLiteral &literal) {
 	if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
 		return false;
 	}
-	auto constant = expression.Cast<BoundConstantExpression>().value;
-	if (constant.IsNull() || constant.type().id() != LogicalTypeId::VARCHAR) {
+	auto &value = ConstantValue(expression);
+	if (value.IsNull() || value.type() != type) {
 		return false;
 	}
-	value = StringValue::Get(constant);
-	// The current TsFile tag-filter C API accepts NUL-terminated strings.
-	// Keeping this predicate in DuckDB avoids truncating embedded NUL bytes
-	// and changing the result rather than merely weakening pushdown.
-	return value.find('\0') == string::npos;
-}
-
-static bool TryGetTagFilterOp(ExpressionType comparison, TagFilterOp &op) {
-	switch (comparison) {
-	case ExpressionType::COMPARE_EQUAL:
-		op = TAG_FILTER_EQ;
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		literal.type = TS_DATATYPE_BOOLEAN;
+		literal.value.boolean = BooleanValue::Get(value);
 		return true;
-	case ExpressionType::COMPARE_NOTEQUAL:
-		op = TAG_FILTER_NEQ;
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+		literal.type = TS_DATATYPE_INT64;
+		literal.value.integer =
+		    type.id() == LogicalTypeId::INTEGER ? IntegerValue::Get(value) : BigIntValue::Get(value);
 		return true;
-	case ExpressionType::COMPARE_LESSTHAN:
-		op = TAG_FILTER_LT;
+	case LogicalTypeId::DATE: {
+		auto date = DateValue::Get(value);
+		if (date == date_t::infinity() || date == date_t::ninfinity()) {
+			return false;
+		}
+		int32_t year, month, day;
+		Date::Convert(date, year, month, day);
+		// TsFile compares the packed YYYYMMDD value, not Arrow epoch days.
+		if (year < 1 || year > 9999) {
+			return false;
+		}
+		literal.type = TS_DATATYPE_INT64;
+		literal.value.integer = year * 10000 + month * 100 + day;
 		return true;
-	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-		op = TAG_FILTER_LTEQ;
+	}
+	case LogicalTypeId::TIMESTAMP_NS:
+		literal.type = TS_DATATYPE_INT64;
+		literal.value.integer = TimestampNSValue::Get(value).value;
 		return true;
-	case ExpressionType::COMPARE_GREATERTHAN:
-		op = TAG_FILTER_GT;
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+		literal.type = TS_DATATYPE_DOUBLE;
+		literal.value.real = type.id() == LogicalTypeId::FLOAT ? FloatValue::Get(value) : DoubleValue::Get(value);
+		return !std::isnan(literal.value.real);
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB: {
+		auto &bytes = StringValue::Get(value);
+		literal.type = TS_DATATYPE_STRING;
+		literal.value.string = bytes.c_str();
+		literal.string_length = bytes.size();
 		return true;
-	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-		op = TAG_FILTER_GTEQ;
-		return true;
+	}
 	default:
 		return false;
 	}
 }
 
-static unique_ptr<TsFileTagFilterSpec> TryCreateTagFilterSpec(const Expression &expression, const LogicalGet &get,
-                                                              const TsFileBindData &bind_data) {
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
-		auto &comparison = expression.Cast<BoundComparisonExpression>();
-		auto comparison_type = comparison.GetExpressionType();
-		idx_t tag_index;
-		string value;
-		if (TryGetTagColumnIndex(*comparison.left, get, bind_data, tag_index) &&
-		    TryGetStringConstant(*comparison.right, value)) {
-			// Already in column OP constant form.
-		} else if (TryGetTagColumnIndex(*comparison.right, get, bind_data, tag_index) &&
-		           TryGetStringConstant(*comparison.left, value)) {
-			comparison_type = FlipComparisonExpression(comparison_type);
-		} else {
-			return nullptr;
-		}
-		TagFilterOp op;
-		if (!TryGetTagFilterOp(comparison_type, op)) {
-			return nullptr;
-		}
-		auto result = make_uniq<TsFileTagFilterSpec>();
-		result->kind = TsFileTagFilterKind::COMPARISON;
-		result->comparison = op;
-		result->column_name = bind_data.column_names[tag_index];
-		result->value = value;
-		result->display = expression.ToString();
-		return result;
-	}
+static TsFileExpression CreateLeaf(const string &name, ExpressionOp op, const ExpressionLiteral *literal) {
+	ExpressionHandle result = nullptr;
+	tsfile_expression_create(name.c_str(), op, literal, &result);
+	return TsFileExpression(result);
+}
 
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_BETWEEN) {
-		auto &between = expression.Cast<BoundBetweenExpression>();
-		idx_t tag_index;
-		string lower;
-		string upper;
-		if (!between.lower_inclusive || !between.upper_inclusive ||
-		    !TryGetTagColumnIndex(*between.input, get, bind_data, tag_index) ||
-		    !TryGetStringConstant(*between.lower, lower) || !TryGetStringConstant(*between.upper, upper)) {
-			return nullptr;
-		}
-		auto result = make_uniq<TsFileTagFilterSpec>();
-		result->kind = TsFileTagFilterKind::BETWEEN;
-		result->column_name = bind_data.column_names[tag_index];
-		result->value = lower;
-		result->upper = upper;
-		result->display = expression.ToString();
-		return result;
-	}
-
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
-		auto &op = expression.Cast<BoundOperatorExpression>();
-		if (op.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
-		    op.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
-			idx_t tag_index;
-			if (op.children.size() != 1 || !TryGetTagColumnIndex(*op.children[0], get, bind_data, tag_index)) {
-				return nullptr;
-			}
-			auto result = make_uniq<TsFileTagFilterSpec>();
-			result->kind = op.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL
-			                   ? TsFileTagFilterKind::IS_NULL
-			                   : TsFileTagFilterKind::IS_NOT_NULL;
-			result->column_name = bind_data.column_names[tag_index];
-			result->display = expression.ToString();
-			return result;
-		}
+static TsFileExpression CreateComparison(const string &name, ExpressionType type, const ExpressionLiteral &literal) {
+	// DuckDB orders NaN above all other values. For a non-NaN literal the
+	// complement of <= (or <) preserves that order and still excludes NULL.
+	const bool floating = literal.type == TS_DATATYPE_DOUBLE;
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return CreateLeaf(name, TS_OPERATOR_EQ, &literal);
+	case ExpressionType::COMPARE_NOTEQUAL:
+		return CreateLeaf(name, TS_OPERATOR_NEQ, &literal);
+	case ExpressionType::COMPARE_LESSTHAN:
+		return CreateLeaf(name, TS_OPERATOR_LT, &literal);
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return CreateLeaf(name, TS_OPERATOR_LTEQ, &literal);
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return floating ? NegateFilter(CreateLeaf(name, TS_OPERATOR_LTEQ, &literal))
+		                : CreateLeaf(name, TS_OPERATOR_GT, &literal);
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return floating ? NegateFilter(CreateLeaf(name, TS_OPERATOR_LT, &literal))
+		                : CreateLeaf(name, TS_OPERATOR_GTEQ, &literal);
+	default:
 		return nullptr;
 	}
-
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
-		auto &conjunction = expression.Cast<BoundConjunctionExpression>();
-		if (conjunction.children.empty() || (conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_AND &&
-		                                     conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_OR)) {
-			return nullptr;
-		}
-		auto result = make_uniq<TsFileTagFilterSpec>();
-		result->kind = conjunction.GetExpressionType() == ExpressionType::CONJUNCTION_AND ? TsFileTagFilterKind::AND
-		                                                                                  : TsFileTagFilterKind::OR;
-		result->display = expression.ToString();
-		for (auto &child : conjunction.children) {
-			auto child_filter = TryCreateTagFilterSpec(*child, get, bind_data);
-			if (!child_filter) {
-				return nullptr;
-			}
-			result->children.emplace_back(std::move(child_filter));
-		}
-		return result;
-	}
-
-	return nullptr;
 }
 
-static TagFilterHandle BuildTsFileTagFilter(const TsFileTagFilterSpec &filter, const string &table_name,
-                                            TsFileReader reader) {
-	if (filter.kind == TsFileTagFilterKind::COMPARISON) {
-		ERRNO error = RET_OK;
-		auto result = tsfile_tag_filter_create(reader, table_name.c_str(), filter.column_name.c_str(),
-		                                       filter.value.c_str(), filter.comparison, &error);
-		if (error != RET_OK && result) {
-			tsfile_tag_filter_free(result);
+// A subtree must translate in full to one category. In particular, a mixed
+// TAG/FIELD disjunction cannot be separated into two independent scan filters.
+struct TsFileFilterBuilder {
+	const LogicalGet &get;
+	const TsFileBindData &bind;
+	ColumnCategory category;
+
+	const string *Column(const Expression &expr) const {
+		idx_t index;
+		if (!TryGetTsFileColumnIndex(expr, get, index) || index == 0 || index >= bind.column_names.size() ||
+		    bind.column_categories[index] != category) {
 			return nullptr;
+		}
+		return &bind.column_names[index];
+	}
+
+	// TAG ranges use UTF-16 ordering in TsFile. Comparisons to a literal
+	// containing U+E000 or higher can disagree with DuckDB's UTF-8 order.
+	bool CompatibleOrder(const ExpressionLiteral &literal) const {
+		if (category != TAG) {
+			return true;
+		}
+		for (size_t i = 0; i < literal.string_length; i++) {
+			if (static_cast<unsigned char>(literal.value.string[i]) >= 0xee) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	TsFileExpression BuildIn(const BoundOperatorExpression &op) const {
+		auto &children = FilterChildren(op);
+		if (category != FIELD || children.size() < 2 || children.size() > TSFILE_MAX_EXPRESSION_DEPTH) {
+			return nullptr;
+		}
+		auto &column = *children[0];
+		auto name = Column(column);
+		if (!name) {
+			return nullptr;
+		}
+		TsFileExpression result;
+		for (idx_t i = 1; i < children.size(); i++) {
+			ExpressionLiteral literal {};
+			if (!TryGetLiteral(*children[i], ExpressionReturnType(column), literal) ||
+			    !CombineFilters(result, CreateLeaf(*name, TS_OPERATOR_EQ, &literal), true)) {
+				return nullptr;
+			}
+		}
+		if (op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+			return NegateFilter(std::move(result));
 		}
 		return result;
 	}
 
-	if (filter.kind == TsFileTagFilterKind::BETWEEN) {
-		ERRNO error = RET_OK;
-		auto result = tsfile_tag_filter_between(reader, table_name.c_str(), filter.column_name.c_str(),
-		                                        filter.value.c_str(), filter.upper.c_str(), false, &error);
-		if (error != RET_OK && result) {
-			tsfile_tag_filter_free(result);
+	TsFileExpression Build(const Expression &expr) const {
+		auto cmp = GetComparison(expr);
+		if (cmp.column) {
+			auto name = Column(*cmp.column);
+			auto &type = ExpressionReturnType(*cmp.column);
+			ExpressionLiteral lower {}, upper {};
+			if (!name || !TryGetLiteral(*cmp.value, type, lower)) {
+				return nullptr;
+			}
+			if (cmp.op != ExpressionType::COMPARE_EQUAL && cmp.op != ExpressionType::COMPARE_NOTEQUAL &&
+			    !CompatibleOrder(lower)) {
+				return nullptr;
+			}
+			if (!cmp.upper) {
+				return CreateComparison(*name, cmp.op, lower);
+			}
+			if (!TryGetLiteral(*cmp.upper, type, upper) || !CompatibleOrder(upper)) {
+				return nullptr;
+			}
+			if (cmp.op == ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+			    cmp.upper_op == ExpressionType::COMPARE_LESSTHANOREQUALTO) {
+				ExpressionHandle result = nullptr;
+				tsfile_expression_between(name->c_str(), &lower, &upper, false, &result);
+				return TsFileExpression(result);
+			}
+			auto result = CreateComparison(*name, cmp.op, lower);
+			if (!result || !CombineFilters(result, CreateComparison(*name, cmp.upper_op, upper))) {
+				return nullptr;
+			}
+			return result;
+		}
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::BOUND_COLUMN_REF: {
+			// DuckDB simplifies boolean_field = TRUE to the column itself.
+			auto name = Column(expr);
+			if (!name || ExpressionReturnType(expr) != LogicalType::BOOLEAN) {
+				return nullptr;
+			}
+			ExpressionLiteral literal {};
+			literal.type = TS_DATATYPE_BOOLEAN;
+			literal.value.boolean = true;
+			return CreateLeaf(*name, TS_OPERATOR_EQ, &literal);
+		}
+		case ExpressionClass::BOUND_OPERATOR: {
+			auto &op = expr.Cast<BoundOperatorExpression>();
+			if (op.GetExpressionType() == ExpressionType::COMPARE_IN ||
+			    op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
+				return BuildIn(op);
+			}
+			auto &children = FilterChildren(op);
+			if (children.size() != 1) {
+				return nullptr;
+			}
+			auto &child = *children[0];
+			if (op.GetExpressionType() == ExpressionType::OPERATOR_NOT && category == FIELD) {
+				return NegateFilter(Build(child));
+			}
+			auto name = Column(child);
+			if (!name) {
+				return nullptr;
+			}
+			if (op.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL) {
+				return CreateLeaf(*name, TS_OPERATOR_IS_NULL, nullptr);
+			}
+			if (op.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL) {
+				return CreateLeaf(*name, TS_OPERATOR_IS_NOT_NULL, nullptr);
+			}
 			return nullptr;
 		}
-		return result;
-	}
-
-	if (filter.kind == TsFileTagFilterKind::IS_NULL || filter.kind == TsFileTagFilterKind::IS_NOT_NULL) {
-		ERRNO error = RET_OK;
-		auto op = filter.kind == TsFileTagFilterKind::IS_NULL ? TAG_FILTER_IS_NULL : TAG_FILTER_IS_NOT_NULL;
-		// The current C wrapper validates value even for NULL-aware operators;
-		// the value is ignored by the underlying builder.
-		auto result = tsfile_tag_filter_create(reader, table_name.c_str(), filter.column_name.c_str(), "", op, &error);
-		if (error != RET_OK && result) {
-			tsfile_tag_filter_free(result);
-			return nullptr;
-		}
-		return result;
-	}
-
-	if (filter.kind == TsFileTagFilterKind::AND || filter.kind == TsFileTagFilterKind::OR) {
-		if (filter.children.empty()) {
-			return nullptr;
-		}
-		TagFilterHandle result = nullptr;
-		for (auto &child_filter : filter.children) {
-			auto child = BuildTsFileTagFilter(*child_filter, table_name, reader);
-			if (!child) {
-				if (result) {
-					tsfile_tag_filter_free(result);
+		case ExpressionClass::BOUND_CONJUNCTION: {
+			auto &conjunction = expr.Cast<BoundConjunctionExpression>();
+			TsFileExpression result;
+			for (auto &child : FilterChildren(conjunction)) {
+				if (!CombineFilters(result, Build(*child),
+				                    expr.GetExpressionType() == ExpressionType::CONJUNCTION_OR)) {
+					return nullptr;
 				}
-				return nullptr;
 			}
-			if (!result) {
-				result = child;
-				continue;
-			}
-			auto combined = filter.kind == TsFileTagFilterKind::AND ? tsfile_tag_filter_and(result, child)
-			                                                        : tsfile_tag_filter_or(result, child);
-			if (!combined) {
-				tsfile_tag_filter_free(result);
-				tsfile_tag_filter_free(child);
-				return nullptr;
-			}
-			result = combined;
+			return result;
 		}
-		return result;
+		default:
+			return nullptr;
+		}
 	}
-
-	return nullptr;
-}
+};
 
 static void TsFileComplexFilterPushdown(ClientContext &, LogicalGet &get, FunctionData *bind_data_p,
                                         vector<unique_ptr<Expression>> &filters) {
-	auto &bind_data = bind_data_p->Cast<TsFileBindData>();
-	for (idx_t filter_index = 0; filter_index < filters.size();) {
-		if (TryPushdownTimeComparison(get, bind_data, *filters[filter_index])) {
-			filters.erase_at(filter_index);
+	auto &bind = bind_data_p->Cast<TsFileBindData>();
+	for (idx_t i = 0; i < filters.size();) {
+		if (TryPushdownTimeComparison(get, bind, *filters[i])) {
+			filters.erase_at(i);
 		} else {
-			auto tag_filter = TryCreateTagFilterSpec(*filters[filter_index], get, bind_data);
-			if (tag_filter) {
-				bind_data.tag_filters.emplace_back(std::move(tag_filter));
-				filters.erase_at(filter_index);
-			} else {
-				filter_index++;
+			i++;
+		}
+	}
+	for (auto category : {TAG, FIELD}) {
+		auto &target = category == TAG ? bind.tag_filter : bind.field_filter;
+		if (target) {
+			continue;
+		}
+		TsFileFilterBuilder builder {get, bind, category};
+		auto filter = make_shared_ptr<TsFileFilter>();
+		for (idx_t i = 0; i < filters.size();) {
+			if (!CombineFilters(filter->expression, builder.Build(*filters[i]))) {
+				i++;
+				continue;
 			}
+			if (!filter->display.empty()) {
+				filter->display += " AND ";
+			}
+			filter->display += filters[i]->ToString();
+			filters.erase_at(i);
+		}
+		if (filter->expression) {
+			target = std::move(filter);
 		}
 	}
 }
@@ -536,15 +614,11 @@ static InsertionOrderPreservingMap<string> TsFileToString(TableFunctionToStringI
 	           bind_data.end_time != std::numeric_limits<int64_t>::max()) {
 		result["Time Range"] = StringUtil::Format("[%lld, %lld]", bind_data.start_time, bind_data.end_time);
 	}
-	if (!bind_data.tag_filters.empty()) {
-		string tag_filter_text;
-		for (auto &tag_filter : bind_data.tag_filters) {
-			if (!tag_filter_text.empty()) {
-				tag_filter_text += " AND ";
-			}
-			tag_filter_text += tag_filter->display;
-		}
-		result["TAG Filter"] = tag_filter_text;
+	if (bind_data.tag_filter) {
+		result["TAG Filter"] = bind_data.tag_filter->display;
+	}
+	if (bind_data.field_filter) {
+		result["FIELD Filter"] = bind_data.field_filter->display;
 	}
 	return result;
 }
@@ -576,7 +650,7 @@ static LogicalType ToDuckDBType(TSDataType type) {
 }
 
 static unique_ptr<FunctionData> TsFileScanBind(ClientContext &, TableFunctionBindInput &input,
-                                               vector<LogicalType> &return_types, vector<string> &names) {
+                                               vector<LogicalType> &return_types, vector<TsFileColumnName> &names) {
 	if (input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
 		throw BinderException("read_tsfile path and table arguments cannot be NULL");
 	}
@@ -647,26 +721,6 @@ static unique_ptr<GlobalTableFunctionState> TsFileScanInit(ClientContext &, Tabl
 	if (!state->reader || error != RET_OK) {
 		throw IOException("Could not open TsFile '%s' (TsFile error %d)", bind_data.file_path, error);
 	}
-	for (auto &tag_filter_expression : bind_data.tag_filters) {
-		auto tag_filter = BuildTsFileTagFilter(*tag_filter_expression, bind_data.table_name, state->reader);
-		if (!tag_filter) {
-			throw IOException("Could not construct TAG filter for table '%s' in TsFile '%s'", bind_data.table_name,
-			                  bind_data.file_path);
-		}
-		if (!state->tag_filter) {
-			state->tag_filter = tag_filter;
-		} else {
-			auto combined = tsfile_tag_filter_and(state->tag_filter, tag_filter);
-			if (!combined) {
-				tsfile_tag_filter_free(state->tag_filter);
-				tsfile_tag_filter_free(tag_filter);
-				state->tag_filter = nullptr;
-				throw IOException("Could not combine TAG filters for table '%s' in TsFile '%s'", bind_data.table_name,
-				                  bind_data.file_path);
-			}
-			state->tag_filter = combined;
-		}
-	}
 
 	vector<string> query_columns;
 	for (auto column_id : input.column_ids) {
@@ -702,10 +756,12 @@ static unique_ptr<GlobalTableFunctionState> TsFileScanInit(ClientContext &, Tabl
 		query_column_ptrs.emplace_back(const_cast<char *>(column.c_str()));
 	}
 
-	state->result_set =
-	    tsfile_query_table_batch(state->reader, bind_data.table_name.c_str(), query_column_ptrs.data(),
-	                             static_cast<uint32_t>(query_column_ptrs.size()), bind_data.start_time,
-	                             bind_data.end_time, state->tag_filter, static_cast<int>(STANDARD_VECTOR_SIZE), &error);
+	state->result_set = tsfile_query_table_with_filters(
+	    state->reader, bind_data.table_name.c_str(), query_column_ptrs.data(),
+	    static_cast<uint32_t>(query_column_ptrs.size()), bind_data.start_time, bind_data.end_time, 0, -1,
+	    bind_data.tag_filter ? bind_data.tag_filter->expression.get() : nullptr,
+	    bind_data.field_filter ? bind_data.field_filter->expression.get() : nullptr,
+	    static_cast<int>(STANDARD_VECTOR_SIZE), &error);
 	if (!state->result_set || error != RET_OK) {
 		throw IOException("Could not query table '%s' in TsFile '%s' (TsFile error %d)", bind_data.table_name,
 		                  bind_data.file_path, error);
@@ -723,17 +779,30 @@ static bool ArrowValueIsValid(const TsFileArrowArray &array, idx_t row) {
 	return validity[source_row / 8] & static_cast<uint8_t>(1U << (source_row & 7U));
 }
 
+template <class T>
+static T *MutableData(Vector &output) {
+#ifdef TSFILE_DUCKDB_V2
+	return FlatVector::GetDataMutable<T>(output);
+#else
+	return FlatVector::GetData<T>(output);
+#endif
+}
+
 template <class SOURCE, class TARGET = SOURCE>
 static void CopyFixedWidth(const TsFileArrowArray &array, Vector &output, idx_t count) {
 	auto source = static_cast<const SOURCE *>(array.buffers[1]) + array.offset;
-	auto target = FlatVector::GetData<TARGET>(output);
+	auto target = MutableData<TARGET>(output);
 	for (idx_t row = 0; row < count; row++) {
 		target[row] = TARGET(source[row]);
 	}
 }
 
 static void CopyArrowColumn(const TsFileArrowArray &array, TSDataType type, Vector &output, idx_t count) {
+#ifdef TSFILE_DUCKDB_V2
+	auto &validity = FlatVector::ValidityMutable(output);
+#else
 	auto &validity = FlatVector::Validity(output);
+#endif
 	validity.SetAllValid(count);
 	for (idx_t row = 0; row < count; row++) {
 		if (!ArrowValueIsValid(array, row)) {
@@ -744,7 +813,7 @@ static void CopyArrowColumn(const TsFileArrowArray &array, TSDataType type, Vect
 	switch (type) {
 	case TS_DATATYPE_BOOLEAN: {
 		auto source = static_cast<const uint8_t *>(array.buffers[1]);
-		auto target = FlatVector::GetData<bool>(output);
+		auto target = MutableData<bool>(output);
 		for (idx_t row = 0; row < count; row++) {
 			auto source_row = static_cast<idx_t>(array.offset) + row;
 			target[row] = source[source_row / 8] & static_cast<uint8_t>(1U << (source_row & 7U));
@@ -774,7 +843,7 @@ static void CopyArrowColumn(const TsFileArrowArray &array, TSDataType type, Vect
 	case TS_DATATYPE_BLOB: {
 		auto offsets = static_cast<const int32_t *>(array.buffers[1]);
 		auto data = static_cast<const char *>(array.buffers[2]);
-		auto target = FlatVector::GetData<string_t>(output);
+		auto target = MutableData<string_t>(output);
 		for (idx_t row = 0; row < count; row++) {
 			if (!ArrowValueIsValid(array, row)) {
 				continue;
@@ -816,6 +885,11 @@ static void TsFileScanFunction(ClientContext &, TableFunctionInput &input, DataC
 		throw InternalException("read_tsfile projection mapping does not match the output chunk");
 	}
 
+#ifdef TSFILE_DUCKDB_V2
+	output.SetChildCardinality(count);
+#else
+	output.SetCardinality(count);
+#endif
 	for (idx_t output_column = 0; output_column < state.arrow_child_for_output.size(); output_column++) {
 		auto arrow_child = state.arrow_child_for_output[output_column];
 		if (arrow_child == DConstants::INVALID_INDEX) {
@@ -827,7 +901,6 @@ static void TsFileScanFunction(ClientContext &, TableFunctionInput &input, DataC
 		CopyArrowColumn(*state.current_array.children[arrow_child], state.output_types[output_column],
 		                output.data[output_column], count);
 	}
-	output.SetCardinality(count);
 }
 
 static void LoadInternal(ExtensionLoader &loader) {
@@ -856,7 +929,7 @@ std::string TsfileExtension::Version() const {
 #ifdef EXT_VERSION_TSFILE
 	return EXT_VERSION_TSFILE;
 #else
-	return "0.1.0";
+	return "0.2.0";
 #endif
 }
 

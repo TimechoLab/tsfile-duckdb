@@ -1,3 +1,7 @@
+# name: test/sql/tsfile_write.test
+# description: Write DuckDB query results to an Apache TsFile
+# group: [sql]
+
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
 # distributed with this work for additional information
@@ -13,10 +17,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-# name: test/sql/tsfile_write.test
-# description: Write DuckDB query results to an Apache TsFile
-# group: [tsfile]
 
 require tsfile
 
@@ -121,7 +121,7 @@ WHERE device_id IS NOT NULL;
 ----
 3
 
-# VARCHAR FIELD predicates remain in DuckDB and retain normal SQL semantics.
+# VARCHAR FIELD predicates work with a count-only projection.
 query I
 SELECT count(*)
 FROM read_tsfile('__TEST_DIR__/tsfile_write_roundtrip.tsfile', 'sensors')
@@ -149,6 +149,14 @@ SELECT count(*), min(time), max(time)
 FROM read_tsfile('__TEST_DIR__/tsfile_write_many.tsfile', 'sensors');
 ----
 5000	0	4999
+
+# A filter-only FIELD spans multiple output batches and device boundaries.
+query III
+SELECT count(*), min(time), max(time)
+FROM read_tsfile('__TEST_DIR__/tsfile_write_many.tsfile', 'sensors')
+WHERE value_l >= 2000;
+----
+4000	1000	4999
 
 statement error
 COPY (
@@ -250,7 +258,7 @@ FROM read_tsfile('__TEST_DIR__/tsfile_write_timestamp.tsfile', 'timestamp_fields
 ----
 TIMESTAMP_NS	2024-10-20 12:34:56.123456
 
-# DATE writing is rejected until the TsFile DATE conversion is timezone-safe.
+# DATE writing is outside the supported COPY type set.
 statement error
 COPY (
     SELECT 1::BIGINT AS time, DATE '2024-10-20' AS day
@@ -373,8 +381,7 @@ TO '__TEST_DIR__/tsfile_write_roundtrip.tsfile'
 ----
 TsFile COPY cannot write directly to an existing path; omit USE_TMP_FILE false
 
-# Embedded NUL bytes cannot be represented by the current TsFile tag-filter C
-# API, so equality and BETWEEN stay in DuckDB instead of being pushed down.
+# The expression API uses explicit byte lengths for TAG literals too.
 statement ok
 COPY (
     SELECT *
